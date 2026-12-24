@@ -1,0 +1,105 @@
+pipeline {
+  agent any
+
+  options {
+    timestamps()
+    ansiColor('xterm')
+  }
+
+  parameters {
+    choice(
+      name: 'ACTION',
+      choices: ['init', 'plan', 'apply', 'destroy'],
+      description: 'Select the Terraform action to execute'
+    )
+  }
+
+  environment {
+    TF_DIR = 'infra'
+    TF_IN_AUTOMATION = 'true'
+  }
+
+  stages {
+    stage('Checkout') {
+      steps {
+        checkout scm
+      }
+    }
+
+    stage('Validate Parameter') {
+      steps {
+        script {
+          def allowed = ['init', 'plan', 'apply', 'destroy']
+          if (!allowed.contains(params.ACTION)) {
+            error("Invalid ACTION '${params.ACTION}'. Allowed: ${allowed.join(', ')}")
+          }
+          echo "Selected Terraform ACTION: ${params.ACTION}"
+        }
+      }
+    }
+
+    stage('Approval Gate') {
+      when {
+        expression { params.ACTION in ['apply', 'destroy'] }
+      }
+      steps {
+        input(
+          message: "Approve Terraform '${params.ACTION}' on ${env.JOB_NAME} #${env.BUILD_NUMBER}?",
+          ok: 'Approve'
+        )
+      }
+    }
+
+    stage('Terraform Execution') {
+      steps {
+        withCredentials([
+          string(credentialsId: 'azure-client-id', variable: 'ARM_CLIENT_ID'),
+          string(credentialsId: 'azure-client-secret', variable: 'ARM_CLIENT_SECRET'),
+          string(credentialsId: 'azure-subscription-id', variable: 'ARM_SUBSCRIPTION_ID'),
+          string(credentialsId: 'azure-tenant-id', variable: 'ARM_TENANT_ID')
+        ]) {
+          dir("${env.TF_DIR}") {
+            script {
+              switch (params.ACTION) {
+                case 'init':
+                  sh 'terraform init -input=false'
+                  break
+                case 'plan':
+                  sh 'terraform init -input=false'
+                  sh 'terraform validate'
+                  sh 'terraform plan -input=false -out=tfplan'
+                  break
+                case 'apply':
+                  sh 'terraform init -input=false'
+                  sh 'terraform apply -input=false -auto-approve'
+                  break
+                case 'destroy':
+                  sh 'terraform init -input=false'
+                  sh 'terraform destroy -input=false -auto-approve'
+                  break
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
+  post {
+    success {
+      echo "STATUS: SUCCESS — Terraform '${params.ACTION}' completed for build #${env.BUILD_NUMBER}."
+    }
+    unstable {
+      echo "STATUS: UNSTABLE — Terraform '${params.ACTION}' finished with warnings."
+    }
+    failure {
+      echo "STATUS: FAILURE — Terraform '${params.ACTION}' failed. Check console logs above."
+    }
+    aborted {
+      echo "STATUS: ABORTED — Approval denied or build cancelled for '${params.ACTION}'."
+    }
+    always {
+      archiveArtifacts artifacts: "${env.TF_DIR}/tfplan", allowEmptyArchive: true
+    }
+  }
+}
