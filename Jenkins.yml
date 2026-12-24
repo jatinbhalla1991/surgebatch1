@@ -1,0 +1,19 @@
+pipeline {
+    agent any
+
+    stages {
+        stage('Checkout') {
+            steps {
+                git branch: 'main',
+                    credentialsId: 'github-token',
+                    url: 'https://github.com/sowjanyajollu/surgebatch1.git'
+            }
+        }
+        stage('Build & Validate') {
+            steps {
+                echo 'Running pipeline checks...'
+                // Add your build or Terraform validation commands here
+            }
+        }
+    }
+}
