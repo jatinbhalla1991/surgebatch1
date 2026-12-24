@@ -103,3 +103,38 @@ pipeline {
     }
   }
 }
+stage('Terraform Execution') {
+  steps {
+    withCredentials([
+      string(credentialsId: 'azure-client-id', variable: 'ARM_CLIENT_ID'),
+      string(credentialsId: 'azure-client-secret', variable: 'ARM_CLIENT_SECRET'),
+      string(credentialsId: 'azure-subscription-id', variable: 'ARM_SUBSCRIPTION_ID'),
+      string(credentialsId: 'azure-tenant-id', variable: 'ARM_TENANT_ID')
+    ]) {
+      dir("${env.TF_DIR}") {
+        script {
+          switch (env.VALIDATED_ACTION) {
+            case 'init':
+              sh 'terraform init -input=false'
+              break
+            case 'plan':
+              sh 'terraform init -input=false'
+              sh 'terraform validate'
+              sh 'terraform plan -input=false -out=tfplan'
+              break
+            case 'apply':
+              sh 'terraform init -input=false'
+              sh 'terraform apply -input=false -auto-approve'
+              break
+            case 'destroy':
+              sh 'terraform init -input=false'
+              sh 'terraform destroy -input=false -auto-approve'
+              break
+            default:
+              error("Unsupported ACTION: ${env.VALIDATED_ACTION}")
+          }
+        }
+      }
+    }
+  }
+}
