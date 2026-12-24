@@ -4,6 +4,7 @@ pipeline {
   options {
     timestamps()
     ansiColor('xterm')
+    buildDiscarder(logRotator(numToKeepStr: '20'))
   }
 
   parameters {
@@ -17,6 +18,7 @@ pipeline {
   environment {
     TF_DIR = 'infra'
     TF_IN_AUTOMATION = 'true'
+    TF_LOG_FILE = 'terraform-error.log'
   }
 
   stages {
@@ -29,24 +31,40 @@ pipeline {
     stage('Validate Parameter') {
       steps {
         script {
-          def allowed = ['init', 'plan', 'apply', 'destroy']
-          if (!allowed.contains(params.ACTION)) {
-            error("Invalid ACTION '${params.ACTION}'. Allowed: ${allowed.join(', ')}")
+          def allowedActions = ['init', 'plan', 'apply', 'destroy']
+          if (!allowedActions.contains(params.ACTION)) {
+            error("Invalid ACTION '${params.ACTION}'. Allowed values: ${allowedActions.join(', ')}")
           }
-          echo "Selected Terraform ACTION: ${params.ACTION}"
+          env.VALIDATED_ACTION = params.ACTION
+          currentBuild.displayName = "#${env.BUILD_NUMBER} [${env.VALIDATED_ACTION}]"
+          echo "Validated Terraform ACTION: ${env.VALIDATED_ACTION}"
         }
       }
     }
 
     stage('Approval Gate') {
       when {
-        expression { params.ACTION in ['apply', 'destroy'] }
+        expression { env.VALIDATED_ACTION in ['apply', 'destroy'] }
       }
       steps {
-        input(
-          message: "Approve Terraform '${params.ACTION}' on ${env.JOB_NAME} #${env.BUILD_NUMBER}?",
-          ok: 'Approve'
-        )
+        timeout(time: 30, unit: 'MINUTES') {
+          script {
+            def isDestroy = (env.VALIDATED_ACTION == 'destroy')
+            def promptMessage = isDestroy
+              ? "DESTRUCTIVE ACTION: Approve 'terraform destroy' on ${env.JOB_NAME} #${env.BUILD_NUMBER}?"
+              : "Approve 'terraform apply' on ${env.JOB_NAME} #${env.BUILD_NUMBER}?"
+
+            def approver = input(
+              message: promptMessage,
+              ok: isDestroy ? 'Confirm Destroy' : 'Approve Apply',
+              // Optional: restrict to a Jenkins user/group ID, e.g. 'infra-approvers'
+              submitterParameter: 'APPROVED_BY'
+            )
+
+            env.APPROVED_BY = approver ?: 'unknown'
+            echo "Approval granted for '${env.VALIDATED_ACTION}' by ${env.APPROVED_BY}."
+          }
+        }
       }
     }
 
@@ -60,23 +78,40 @@ pipeline {
         ]) {
           dir("${env.TF_DIR}") {
             script {
-              switch (params.ACTION) {
+              def runTf = { String cmd ->
+                sh """
+                  set -o pipefail
+                  ${cmd} 2>&1 | tee ${env.TF_LOG_FILE}
+                """
+              }
+
+              switch (env.VALIDATED_ACTION) {
                 case 'init':
-                  sh 'terraform init -input=false'
+                  runTf('terraform init -input=false')
                   break
+
                 case 'plan':
-                  sh 'terraform init -input=false'
+                  runTf('terraform init -input=false')
                   sh 'terraform validate'
-                  sh 'terraform plan -input=false -out=tfplan'
+                  runTf('terraform plan -input=false -out=tfplan')
                   break
+
                 case 'apply':
-                  sh 'terraform init -input=false'
-                  sh 'terraform apply -input=false -auto-approve'
+                  runTf('terraform init -input=false')
+                  if (fileExists('tfplan')) {
+                    runTf('terraform apply -input=false -auto-approve tfplan')
+                  } else {
+                    runTf('terraform apply -input=false -auto-approve')
+                  }
                   break
+
                 case 'destroy':
-                  sh 'terraform init -input=false'
-                  sh 'terraform destroy -input=false -auto-approve'
+                  runTf('terraform init -input=false')
+                  runTf('terraform destroy -input=false -auto-approve')
                   break
+
+                default:
+                  error("Unsupported ACTION: ${env.VALIDATED_ACTION}")
               }
             }
           }
@@ -87,107 +122,32 @@ pipeline {
 
   post {
     success {
-      echo "STATUS: SUCCESS — Terraform '${params.ACTION}' completed for build #${env.BUILD_NUMBER}."
-    }
-    unstable {
-      echo "STATUS: UNSTABLE — Terraform '${params.ACTION}' finished with warnings."
-    }
-    failure {
-      echo "STATUS: FAILURE — Terraform '${params.ACTION}' failed. Check console logs above."
-    }
-    aborted {
-      echo "STATUS: ABORTED — Approval denied or build cancelled for '${params.ACTION}'."
-    }
-    always {
-      archiveArtifacts artifacts: "${env.TF_DIR}/tfplan", allowEmptyArchive: true
-    }
-  }
-}
-stage('Terraform Execution') {
-  steps {
-    withCredentials([
-      string(credentialsId: 'azure-client-id', variable: 'ARM_CLIENT_ID'),
-      string(credentialsId: 'azure-client-secret', variable: 'ARM_CLIENT_SECRET'),
-      string(credentialsId: 'azure-subscription-id', variable: 'ARM_SUBSCRIPTION_ID'),
-      string(credentialsId: 'azure-tenant-id', variable: 'ARM_TENANT_ID')
-    ]) {
-      dir("${env.TF_DIR}") {
-        script {
-          switch (env.VALIDATED_ACTION) {
-            case 'init':
-              sh 'terraform init -input=false'
-              break
-            case 'plan':
-              sh 'terraform init -input=false'
-              sh 'terraform validate'
-              sh 'terraform plan -input=false -out=tfplan'
-              break
-            case 'apply':
-              sh 'terraform init -input=false'
-              sh 'terraform apply -input=false -auto-approve'
-              break
-            case 'destroy':
-              sh 'terraform init -input=false'
-              sh 'terraform destroy -input=false -auto-approve'
-              break
-            default:
-              error("Unsupported ACTION: ${env.VALIDATED_ACTION}")
-          }
-        }
+      script {
+        currentBuild.description = "ACTION=${env.VALIDATED_ACTION} | Status=SUCCESS | ApprovedBy=${env.APPROVED_BY ?: 'N/A'}"
+        echo "STATUS: SUCCESS — Terraform '${env.VALIDATED_ACTION}' completed for ${env.JOB_NAME} #${env.BUILD_NUMBER}."
       }
     }
-  }
-}
-stage('Approval Gate') {
-  when {
-    expression { params.ACTION in ['apply', 'destroy'] }
-  }
-  steps {
-    script {
-      def isDestroy = (params.ACTION == 'destroy')
-      def promptText = isDestroy
-        ? "DESTRUCTIVE ACTION: Approve 'terraform destroy' on ${env.JOB_NAME} #${env.BUILD_NUMBER}?"
-        : "Approve 'terraform apply' on ${env.JOB_NAME} #${env.BUILD_NUMBER}?"
-
-      def approval = input(
-        message: promptText,
-        ok: isDestroy ? 'Confirm Destroy' : 'Approve Apply',
-        submitter: 'infra-approvers', // optional: Jenkins user/group IDs; omit to allow any logged-in user
-        submitterParameter: 'APPROVED_BY'
-      )
-
-      env.APPROVED_BY = approval ?: 'unknown'
-      echo "Approved '${params.ACTION}' by: ${env.APPROVED_BY}"
+    unstable {
+      script {
+        currentBuild.description = "ACTION=${env.VALIDATED_ACTION} | Status=UNSTABLE | ApprovedBy=${env.APPROVED_BY ?: 'N/A'}"
+        echo "STATUS: UNSTABLE — Terraform '${env.VALIDATED_ACTION}' completed with warnings."
+      }
     }
-  }
-}
-post {
-  success {
-    script {
-      currentBuild.description = "ACTION=${params.ACTION} | Status=SUCCESS"
-      echo "✅ SUCCESS: Terraform '${params.ACTION}' completed for ${env.JOB_NAME} #${env.BUILD_NUMBER}."
+    failure {
+      script {
+        currentBuild.description = "ACTION=${env.VALIDATED_ACTION} | Status=FAILED | ApprovedBy=${env.APPROVED_BY ?: 'N/A'}"
+        echo "STATUS: FAILURE — Terraform '${env.VALIDATED_ACTION}' failed in build #${env.BUILD_NUMBER}. Review archived logs."
+      }
     }
-  }
-  unstable {
-    script {
-      currentBuild.description = "ACTION=${params.ACTION} | Status=UNSTABLE"
-      echo "⚠️ UNSTABLE: Terraform '${params.ACTION}' finished with warnings."
+    aborted {
+      script {
+        currentBuild.description = "ACTION=${env.VALIDATED_ACTION} | Status=ABORTED | ApprovedBy=${env.APPROVED_BY ?: 'N/A'}"
+        echo "STATUS: ABORTED — Approval denied, timed out, or build cancelled for '${env.VALIDATED_ACTION}'."
+      }
     }
-  }
-  failure {
-    script {
-      currentBuild.description = "ACTION=${params.ACTION} | Status=FAILED"
-      echo "❌ FAILURE: Terraform '${params.ACTION}' failed in build #${env.BUILD_NUMBER}. Check console output for details."
+    always {
+      archiveArtifacts artifacts: "${env.TF_DIR}/tfplan, ${env.TF_DIR}/terraform-error.log", allowEmptyArchive: true
+      cleanWs notFailBuild: true
     }
-  }
-  aborted {
-    script {
-      currentBuild.description = "ACTION=${params.ACTION} | Status=ABORTED"
-      echo "🛑 ABORTED: Approval denied, timed out, or build cancelled for '${params.ACTION}'."
-    }
-  }
-  always {
-    archiveArtifacts artifacts: "${env.TF_DIR}/tfplan, ${env.TF_DIR}/terraform-error.log", allowEmptyArchive: true
-    cleanWs notFailBuild: true
   }
 }
