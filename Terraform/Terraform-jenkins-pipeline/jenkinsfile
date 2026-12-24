@@ -161,3 +161,33 @@ stage('Approval Gate') {
     }
   }
 }
+post {
+  success {
+    script {
+      currentBuild.description = "ACTION=${params.ACTION} | Status=SUCCESS"
+      echo "✅ SUCCESS: Terraform '${params.ACTION}' completed for ${env.JOB_NAME} #${env.BUILD_NUMBER}."
+    }
+  }
+  unstable {
+    script {
+      currentBuild.description = "ACTION=${params.ACTION} | Status=UNSTABLE"
+      echo "⚠️ UNSTABLE: Terraform '${params.ACTION}' finished with warnings."
+    }
+  }
+  failure {
+    script {
+      currentBuild.description = "ACTION=${params.ACTION} | Status=FAILED"
+      echo "❌ FAILURE: Terraform '${params.ACTION}' failed in build #${env.BUILD_NUMBER}. Check console output for details."
+    }
+  }
+  aborted {
+    script {
+      currentBuild.description = "ACTION=${params.ACTION} | Status=ABORTED"
+      echo "🛑 ABORTED: Approval denied, timed out, or build cancelled for '${params.ACTION}'."
+    }
+  }
+  always {
+    archiveArtifacts artifacts: "${env.TF_DIR}/tfplan, ${env.TF_DIR}/terraform-error.log", allowEmptyArchive: true
+    cleanWs notFailBuild: true
+  }
+}
