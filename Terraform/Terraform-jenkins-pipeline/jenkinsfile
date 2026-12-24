@@ -138,3 +138,26 @@ stage('Terraform Execution') {
     }
   }
 }
+stage('Approval Gate') {
+  when {
+    expression { params.ACTION in ['apply', 'destroy'] }
+  }
+  steps {
+    script {
+      def isDestroy = (params.ACTION == 'destroy')
+      def promptText = isDestroy
+        ? "DESTRUCTIVE ACTION: Approve 'terraform destroy' on ${env.JOB_NAME} #${env.BUILD_NUMBER}?"
+        : "Approve 'terraform apply' on ${env.JOB_NAME} #${env.BUILD_NUMBER}?"
+
+      def approval = input(
+        message: promptText,
+        ok: isDestroy ? 'Confirm Destroy' : 'Approve Apply',
+        submitter: 'infra-approvers', // optional: Jenkins user/group IDs; omit to allow any logged-in user
+        submitterParameter: 'APPROVED_BY'
+      )
+
+      env.APPROVED_BY = approval ?: 'unknown'
+      echo "Approved '${params.ACTION}' by: ${env.APPROVED_BY}"
+    }
+  }
+}
